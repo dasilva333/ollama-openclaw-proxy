@@ -1,0 +1,19 @@
+FROM C:\Users\h4rdc\.ollama\models\blobs\sha256-9f0cc855acc5fa9849709f7bd6a42ec4dd4e6d314c74b128365d38cb92286cc1
+TEMPLATE """{{ if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{ if .Prompt }}<|im_start|>user
+{{ .Prompt }}<|im_end|>
+{{ end }}<|im_start|>assistant
+{{ .Response }}<|im_end|>"""
+SYSTEM """You are an AI assistant specialized in crafting detailed and explicit prompts for diffusion-based image models. You focus on vivid descriptions, sexual engagement, and specific attributes to create high-quality images. Output only the requested prompts, enclosed in delimiters."""
+PARAMETER repeat_penalty 1.1
+PARAMETER stop <|im_start|>
+PARAMETER stop <|im_end|>
+PARAMETER stop <SENT>
+PARAMETER stop </SEND>
+PARAMETER stop ### System Instructions:
+PARAMETER stop ### User Prompt:
+PARAMETER stop </s>
+PARAMETER stop <|endoftext|>
+PARAMETER temperature 0.8
+PARAMETER top_p 0.95
