@@ -365,7 +365,76 @@ function forwardRequest(req, res, body, payload, isChat, isShow, requestId, curr
             if (isChat) {
                 if (accumulatedBuffer) res.write(translateChunk(accumulatedBuffer, req.url === '/api/chat', cleaner));
 
+                // ── END-OF-STREAM TOOL-CALL DETECTION ──
+                // The per-chunk regex can't catch tool calls because the JSON is
+                // split across many tiny SSE chunks. So we scan the FULL accumulated
+                // content here and inject a synthetic tool_calls chunk if found.
+                const fullContent = assistantResponseContent;
+                const codeBlockRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```(?:\w*)\s*\n([\s\S]*?)```/g;
+                let toolMatch;
+                let extractedToolCall = null;
 
+                while ((toolMatch = codeBlockRegex.exec(fullContent)) !== null) {
+                    const raw = (toolMatch[1] || toolMatch[2] || '').trim();
+                    if (!raw) continue;
+                    try {
+                        let parsed = JSON.parse(raw);
+                        if (Array.isArray(parsed)) parsed = parsed[0];
+                        if (!parsed || typeof parsed !== 'object') continue;
+
+                        const name = parsed.name || parsed.tool
+                            || (typeof parsed.function === 'string' ? parsed.function : null)
+                            || (parsed.function && parsed.function.name ? parsed.function.name : null);
+                        if (!name) continue;
+
+                        let args = parsed.arguments || parsed.args || parsed.parameters
+                            || (parsed.function && parsed.function.arguments ? parsed.function.arguments : {});
+                        if (args && typeof args === 'object') {
+                            for (const key in args) {
+                                if (typeof args[key] === 'string') {
+                                    args[key] = args[key].replace(/^"|"$/g, '');
+                                }
+                            }
+                        }
+                        const stringifiedArgs = typeof args === 'object' ? JSON.stringify(args) : args;
+
+                        extractedToolCall = {
+                            id: "call_" + Math.random().toString(36).substr(2, 9),
+                            type: "function",
+                            function: { name, arguments: stringifiedArgs }
+                        };
+                        break; // first valid match only
+                    } catch (e) { /* not valid JSON */ }
+                }
+
+                if (extractedToolCall) {
+                    logEvent({ type: 'TRANS', msg: `🔧 Tool call detected at end-of-stream: ${extractedToolCall.function.name}(${extractedToolCall.function.arguments})` });
+
+                    // Inject a synthetic SSE chunk with the tool_calls field
+                    const isNativeApi = req.url === '/api/chat';
+                    if (isNativeApi) {
+                        // Ollama native format
+                        const syntheticChunk = JSON.stringify({
+                            message: { role: 'assistant', content: '', tool_calls: [extractedToolCall] },
+                            done: false
+                        });
+                        res.write(syntheticChunk + '\n');
+                    } else {
+                        // OpenAI format
+                        const syntheticChunk = JSON.stringify({
+                            id: "chatcmpl-toolcall",
+                            object: "chat.completion.chunk",
+                            created: Math.floor(Date.now() / 1000),
+                            model: "proxy-injected",
+                            choices: [{
+                                index: 0,
+                                delta: { role: 'assistant', content: '', tool_calls: [{ ...extractedToolCall, index: 0 }] },
+                                finish_reason: "tool_calls"
+                            }]
+                        });
+                        res.write(`data: ${syntheticChunk}\n\n`);
+                    }
+                }
 
                 // NOW send the deferred [DONE] / done:true
                 if (deferredDone) {
