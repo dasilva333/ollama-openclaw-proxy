@@ -180,6 +180,16 @@ function translateChunk(rawChunk, isNative, cleaner) {
             }
         }
 
+        // Handle OpenAI-style Content Arrays (e.g. [{type: 'text', text: '...'}] )
+        let isArrayContent = Array.isArray(content);
+        let originalContentArray = isArrayContent ? content : null;
+        if (isArrayContent) {
+            content = originalContentArray
+                .filter(item => item.type === 'text')
+                .map(item => item.text)
+                .join('\n');
+        }
+
         if (targetObj) {
             // Support 'reasoning' field if present (qwen3 style)
             if (targetObj.reasoning && !targetObj.content) {
@@ -243,7 +253,20 @@ function translateChunk(rawChunk, isNative, cleaner) {
                     data.choices[0].finish_reason = "tool_calls";
                 }
             }
-            targetObj.content = content;
+
+            // Restore array structure if that's what we started with
+            if (originalContentArray) {
+                // Find the first text block and update it, or replace the whole array
+                const textIdx = originalContentArray.findIndex(item => item.type === 'text');
+                if (textIdx !== -1) {
+                    originalContentArray[textIdx].text = content;
+                    targetObj.content = originalContentArray;
+                } else {
+                    targetObj.content = [{ type: 'text', text: content }];
+                }
+            } else {
+                targetObj.content = content;
+            }
         }
         return prefix + JSON.stringify(data);
     } catch (e) { return rawChunk; }
