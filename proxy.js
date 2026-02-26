@@ -198,57 +198,68 @@ function translateChunk(rawChunk, isNative, cleaner) {
             }
 
             content = cleaner.clean(content);
-            // Robust regex for catching JSON blocks that look like tool calls
-            // Catches: <tool_call>...</tool_call>, ```json blocks with tool/name/function keys
-            // Also catches raw arrays [ { "name": ... } ] if they appear in a block
-            const toolCallRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```json\s*\n\s*(\[[\s\S]*?\]|\{[\s\S]*?\})\n\s*```/g;
+
+            // ── LENIENT TOOL-CALL EXTRACTION ──
+            // 1. Match ANY triple-backtick block (with or without language tag)
+            // 2. Also match <tool_call> tags
+            const codeBlockRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```(?:\w*)\s*\n([\s\S]*?)```/g;
+            let extractedToolCall = null;
+            let matchToStrip = null;
+
             let match;
-            const tool_calls = [];
-            while ((match = toolCallRegex.exec(content)) !== null) {
+            while ((match = codeBlockRegex.exec(content)) !== null) {
+                const raw = (match[1] || match[2] || '').trim();
+                if (!raw) continue;
+
                 try {
-                    let rawJson = match[1] || match[2];
-                    let parsed = JSON.parse(rawJson);
+                    let parsed = JSON.parse(raw);
 
-                    // Handle both single object and array of objects
-                    const calls = Array.isArray(parsed) ? parsed : [parsed];
+                    // If it's an array, just take the first element
+                    if (Array.isArray(parsed)) parsed = parsed[0];
+                    if (!parsed || typeof parsed !== 'object') continue;
 
-                    for (const call of calls) {
-                        const name = call.name || call.tool || (call.function && typeof call.function === 'string' ? call.function : (call.function && call.function.name ? call.function.name : null));
-                        if (!name) continue;
+                    // Try to find a tool name from any reasonable key
+                    const name = parsed.name || parsed.tool
+                        || (typeof parsed.function === 'string' ? parsed.function : null)
+                        || (parsed.function && parsed.function.name ? parsed.function.name : null);
+                    if (!name) continue;
 
-                        let args = call.arguments || call.args || call.parameters || (call.function && call.function.arguments ? call.function.arguments : {});
+                    // Try to find arguments from any reasonable key
+                    let args = parsed.arguments || parsed.args || parsed.parameters
+                        || (parsed.function && parsed.function.arguments ? parsed.function.arguments : {});
 
-                        // Sanitize arguments: If the query is something like "\"my journal\"", unwrap it
-                        if (args && typeof args === 'object') {
-                            for (let key in args) {
-                                if (typeof args[key] === 'string') {
-                                    // Remove leading/trailing literal quotes if they are double-wrapped
-                                    args[key] = args[key].replace(/^"|"$/g, '');
-                                }
+                    // Sanitize double-wrapped quotes in string args
+                    if (args && typeof args === 'object') {
+                        for (const key in args) {
+                            if (typeof args[key] === 'string') {
+                                args[key] = args[key].replace(/^"|"$/g, '');
                             }
                         }
-
-                        // OpenAI Standard: arguments MUST be a string
-                        const stringifiedArgs = typeof args === 'object' ? JSON.stringify(args) : args;
-
-                        if (isNative) {
-                            tool_calls.push({ function: { name: name, arguments: stringifiedArgs } });
-                        } else {
-                            tool_calls.push({
-                                id: "call_" + Math.random().toString(36).substr(2, 9),
-                                type: "function",
-                                function: { name: name, arguments: stringifiedArgs }
-                            });
-                        }
                     }
-                } catch (e) { }
+
+                    const stringifiedArgs = typeof args === 'object' ? JSON.stringify(args) : args;
+
+                    if (isNative) {
+                        extractedToolCall = { function: { name, arguments: stringifiedArgs } };
+                    } else {
+                        extractedToolCall = {
+                            id: "call_" + Math.random().toString(36).substr(2, 9),
+                            type: "function",
+                            function: { name, arguments: stringifiedArgs }
+                        };
+                    }
+                    matchToStrip = match[0]; // remember the full match so we can strip it
+                    break; // only take the FIRST valid tool call block
+                } catch (e) { /* not valid JSON, skip this block */ }
             }
 
-            if (tool_calls.length > 0) {
-                targetObj.tool_calls = tool_calls;
-                content = content.replace(toolCallRegex, '').trim();
+            if (extractedToolCall) {
+                targetObj.tool_calls = [extractedToolCall];
 
-                // Set finish_reason to tool_calls if we found any
+                // Strip the code block but KEEP any surrounding text (her RP flavor, etc.)
+                content = content.replace(matchToStrip, '').trim();
+
+                // Set finish_reason so OpenClaw knows to execute the tool
                 if (!isNative && data.choices && data.choices[0]) {
                     data.choices[0].finish_reason = "tool_calls";
                 }
@@ -256,7 +267,6 @@ function translateChunk(rawChunk, isNative, cleaner) {
 
             // Restore array structure if that's what we started with
             if (originalContentArray) {
-                // Find the first text block and update it, or replace the whole array
                 const textIdx = originalContentArray.findIndex(item => item.type === 'text');
                 if (textIdx !== -1) {
                     originalContentArray[textIdx].text = content;
