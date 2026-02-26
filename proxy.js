@@ -2,15 +2,86 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
+const { spawn } = require('child_process');
+
 const TARGET_PORT = 11434;
 const PROXY_PORT = 11435;
 const LOG_DIR = path.join(__dirname, 'proxy_logs');
+
+// Models that support native tool calling — pass tools through unmodified
+const NATIVE_TOOL_MODELS = ['qwen3', 'qwen2.5', 'llama3.1', 'llama3.2', 'llama3.3', 'mistral', 'command-r'];
+
+// Parse CLI args
+const turnHandlerArg = process.argv.find(arg => arg.startsWith('--turn-handler='));
+const turnHandler = turnHandlerArg ? turnHandlerArg.split('=')[1] : null;
+
+
+
+const targetChannelArg = process.argv.find(arg => arg.startsWith('--target-channel='));
+const targetChannel = targetChannelArg ? targetChannelArg.split('=')[1] : null;
+
+const telegramAccountArg = process.argv.find(arg => arg.startsWith('--telegram-account='));
+const telegramAccount = telegramAccountArg ? telegramAccountArg.split('=')[1] : null;
+
+// Reset dynamic generation state on startup
+const STATE_FILE = path.join(__dirname, 'generation_state.json');
+if (fs.existsSync(STATE_FILE)) {
+    try { fs.unlinkSync(STATE_FILE); } catch (e) { }
+}
+
+if (turnHandler) {
+    console.log(`[Proxy] Turn handler script identified: ${turnHandler}`);
+    if (targetChannel) console.log(`[Proxy] Target Channel: ${targetChannel}`);
+    if (telegramAccount) console.log(`[Proxy] Telegram Account: ${telegramAccount}`);
+}
 
 if (!fs.existsSync(LOG_DIR)) {
     fs.mkdirSync(LOG_DIR);
 }
 
 const eventLogStream = fs.createWriteStream(path.join(LOG_DIR, 'events.jsonl'), { flags: 'a' });
+const TURNS_FILE = path.join(__dirname, 'turns.json');
+
+// Initialize turns log and counter
+let turnCounter = 0;
+if (!fs.existsSync(TURNS_FILE)) {
+    fs.writeFileSync(TURNS_FILE, JSON.stringify([], null, 2));
+} else {
+    try {
+        const logs = JSON.parse(fs.readFileSync(TURNS_FILE, 'utf8'));
+        if (logs.length > 0) {
+            turnCounter = Math.max(...logs.map(l => l.turn || 0));
+            console.log(`[Proxy] Resuming from Turn ${turnCounter}`);
+        }
+    } catch (e) {
+        console.error('[Proxy] Error parsing turns.json for resume:', e.message);
+    }
+}
+
+// ============================================================
+// GENERATION GATE — Prevents request contention during image gen
+// ============================================================
+let generationGate = Promise.resolve(); // starts unlocked
+let generationInProgress = false;
+let gateResolve = null;
+
+function lockGate() {
+    if (generationInProgress) return; // already locked
+    generationInProgress = true;
+    generationGate = new Promise(resolve => { gateResolve = resolve; });
+    logEvent({ type: 'GATE', msg: '🔒 Gate LOCKED — image generation in progress' });
+}
+
+function unlockGate() {
+    generationInProgress = false;
+    if (gateResolve) {
+        gateResolve();
+        gateResolve = null;
+    }
+    generationGate = Promise.resolve();
+    logEvent({ type: 'GATE', msg: '🔓 Gate UNLOCKED — requests flowing' });
+}
+// ============================================================
 
 function logEvent(event) {
     const entry = JSON.stringify({ timestamp: new Date().toISOString(), ...event });
@@ -19,6 +90,7 @@ function logEvent(event) {
     if (event.type === 'IN') console.log(`\n[${timestamp}] \x1b[36m[INBOUND REQ]\x1b[0m ${event.method} ${event.url} (ID: ${event.id})`);
     if (event.type === 'BYPASS') console.log(`[${timestamp}] \x1b[33m[BYPASS TRIGGERED]\x1b[0m Model: ${event.model}`);
     if (event.type === 'TRANS') console.log(`[${timestamp}] \x1b[95m[TRANSFORMED]\x1b[0m ${event.msg}`);
+    if (event.type === 'GATE') console.log(`[${timestamp}] \x1b[93m[GATE]\x1b[0m ${event.msg}`);
     if (event.type === 'OUT_DONE') console.log(`[${timestamp}] \x1b[32m[STREAM FINISHED]\x1b[0m ID: ${event.id}\n`);
     if (event.type === 'ERR') console.error(`[${timestamp}] \x1b[31m[PROXY ERROR]\x1b[0m ${event.msg}`);
 }
@@ -99,43 +171,205 @@ function translateChunk(rawChunk, isNative, cleaner) {
         if (isNative && data.message && (data.message.content !== undefined)) {
             content = data.message.content; targetObj = data.message;
         } else if (!isNative && data.choices && data.choices[0]) {
-            if (data.choices[0].delta && (data.choices[0].delta.content !== undefined)) {
-                content = data.choices[0].delta.content || ''; targetObj = data.choices[0].delta;
-            } else if (data.choices[0].message && data.choices[0].message.content) {
-                content = data.choices[0].message.content; targetObj = data.choices[0].message;
+            if (data.choices[0].delta) {
+                content = data.choices[0].delta.content || '';
+                targetObj = data.choices[0].delta;
+            } else if (data.choices[0].message) {
+                content = data.choices[0].message.content || '';
+                targetObj = data.choices[0].message;
             }
         }
 
         if (targetObj) {
+            // Support 'reasoning' field if present (qwen3 style)
+            if (targetObj.reasoning && !targetObj.content) {
+                // Optionally move reasoning to content for legacy UIs if needed, 
+                // but for now we just leave it so OpenClaw can see it if it supports it.
+            }
+
             content = cleaner.clean(content);
-            const toolCallRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```json\s*\n\s*{\s*"tool":[\s\S]*?}\n\s*```/g;
+            // Robust regex for catching JSON blocks that look like tool calls
+            // Catches: <tool_call>...</tool_call>, ```json blocks with tool/name/function keys
+            const toolCallRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```json\s*\n\s*(\{\s*"(?:tool|name|function)"[\s\S]*?\})\n\s*```/g;
             let match;
             const tool_calls = [];
             while ((match = toolCallRegex.exec(content)) !== null) {
                 try {
-                    let rawJson = match[1] || match[0].replace(/```json|```/g, '').trim();
+                    let rawJson = match[1] || match[2];
                     const call = JSON.parse(rawJson);
                     const name = call.name || call.tool;
                     const args = call.arguments || call.args || call.parameters || {};
+
+                    // OpenAI Standard: arguments MUST be a string
+                    const stringifiedArgs = typeof args === 'object' ? JSON.stringify(args) : args;
+
                     if (isNative) {
-                        tool_calls.push({ function: { name: name, arguments: args } });
+                        tool_calls.push({ function: { name: name, arguments: stringifiedArgs } });
                     } else {
                         tool_calls.push({
                             id: "call_" + Math.random().toString(36).substr(2, 9),
                             type: "function",
-                            function: { name: name, arguments: typeof args === 'object' ? JSON.stringify(args) : args }
+                            function: { name: name, arguments: stringifiedArgs }
                         });
                     }
                 } catch (e) { }
             }
+
             if (tool_calls.length > 0) {
                 targetObj.tool_calls = tool_calls;
                 content = content.replace(toolCallRegex, '').trim();
+
+                // Set finish_reason to tool_calls if we found any
+                if (!isNative && data.choices && data.choices[0]) {
+                    data.choices[0].finish_reason = "tool_calls";
+                }
             }
             targetObj.content = content;
         }
         return prefix + JSON.stringify(data);
     } catch (e) { return rawChunk; }
+}
+
+// ============================================================
+// REQUEST HANDLER — Now async to support the generation gate
+// ============================================================
+function forwardRequest(req, res, body, payload, isChat, isShow, requestId, currentTurn, userPrompt) {
+    const proxyReq = http.request({
+        hostname: '127.0.0.1', port: TARGET_PORT, path: req.url, method: req.method, headers: req.headers
+    }, (proxyRes) => {
+        logEvent({ type: 'RES_BACK', id: requestId, status: proxyRes.statusCode });
+        let resHeaders = { ...proxyRes.headers };
+
+        if (isShow) {
+            let chunks = [];
+            proxyRes.on('data', c => chunks.push(c));
+            proxyRes.on('end', () => {
+                let data;
+                try {
+                    data = JSON.parse(Buffer.concat(chunks).toString());
+                    const inject = (obj) => {
+                        if (!obj.capabilities) obj.capabilities = [];
+                        if (!obj.capabilities.includes('tools')) obj.capabilities.push('tools');
+                    };
+                    if (req.url === '/api/show') inject(data);
+                    if (data.data) data.data.forEach(m => inject(m));
+                    if (data.models) data.models.forEach(m => inject(m));
+                    const out = JSON.stringify(data);
+                    resHeaders['content-length'] = Buffer.byteLength(out).toString();
+                    res.writeHead(proxyRes.statusCode, resHeaders); res.write(out); res.end();
+                } catch (e) {
+                    res.writeHead(proxyRes.statusCode, resHeaders); res.write(Buffer.concat(chunks)); res.end();
+                }
+            });
+            return;
+        }
+
+        if (isChat) delete resHeaders['content-length'];
+        res.writeHead(proxyRes.statusCode, resHeaders);
+
+        const cleaner = new StreamCleaner();
+        let accumulatedBuffer = '';
+        let assistantResponseContent = '';
+        let deferredDone = null; // Hold [DONE] so we can inject tag before it
+
+        proxyRes.on('data', (chunk) => {
+            accumulatedBuffer += chunk.toString();
+            if (isChat) {
+                const lines = accumulatedBuffer.split('\n');
+                accumulatedBuffer = lines.pop();
+                for (const line of lines) {
+                    if (!line.trim()) { res.write('\n'); continue; }
+
+                    // Defer [DONE] so photo tag can be injected before it
+                    if (line.trim() === 'data: [DONE]') {
+                        deferredDone = line;
+                        continue;
+                    }
+
+                    // For native Ollama, check if this is the final done:true chunk
+                    try {
+                        const peek = JSON.parse(line);
+                        if (peek.done === true) {
+                            deferredDone = line;
+                            continue;
+                        }
+                    } catch (_) { }
+
+                    const transformed = translateChunk(line, req.url === '/api/chat', cleaner);
+                    res.write(transformed + '\n');
+
+                    // Extract content for turns.json
+                    try {
+                        const data = JSON.parse(line.startsWith('data: ') ? line.substring(6) : line);
+                        if (data.message && data.message.content) assistantResponseContent += data.message.content;
+                        else if (data.choices && data.choices[0] && data.choices[0].delta && data.choices[0].delta.content) assistantResponseContent += data.choices[0].delta.content;
+                        else if (data.response) assistantResponseContent += data.response;
+                    } catch (e) { }
+                }
+            } else { res.write(chunk); }
+        });
+
+        proxyRes.on('end', () => {
+            if (isChat) {
+                if (accumulatedBuffer) res.write(translateChunk(accumulatedBuffer, req.url === '/api/chat', cleaner));
+
+
+
+                // NOW send the deferred [DONE] / done:true
+                if (deferredDone) {
+                    res.write(deferredDone + '\n');
+                }
+
+                // Finalize turns.json log for this turn
+                try {
+                    const logs = JSON.parse(fs.readFileSync(TURNS_FILE, 'utf8'));
+                    logs.push({
+                        response: assistantResponseContent.trim(),
+                        prompt: userPrompt,
+                        turn: turnCounter
+                    });
+                    fs.writeFileSync(TURNS_FILE, JSON.stringify(logs, null, 2));
+
+                    // Invoke external handler if present
+                    if (turnHandler) {
+                        const handlerArgs = [path.resolve(turnHandler), String(turnCounter)];
+                        if (targetChannel) handlerArgs.push(`--targetChannel=${targetChannel}`);
+                        if (telegramAccount) handlerArgs.push(`--account=${telegramAccount}`);
+
+                        logEvent({ type: 'TRANS', msg: `Invoking handler: node ${handlerArgs.join(' ')}` });
+
+                        // Lock the gate BEFORE spawning
+                        lockGate();
+
+                        const child = spawn('node', handlerArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+                        // Stream child output in real-time
+                        child.stdout.on('data', (data) => {
+                            data.toString().trim().split('\n').forEach(line => {
+                                if (line) console.log(`[Handler] ${line}`);
+                            });
+                        });
+                        child.stderr.on('data', (data) => {
+                            data.toString().trim().split('\n').forEach(line => {
+                                if (line) console.error(`[Handler] ${line}`);
+                            });
+                        });
+
+                        child.on('close', (code) => {
+                            logEvent({ type: 'GATE', msg: `✅ Generation complete for Turn ${currentTurn} (exit ${code})` });
+                            unlockGate();
+                        });
+                    }
+                } catch (e) { console.error('Turn log error:', e); }
+            } else if (accumulatedBuffer) { res.write(accumulatedBuffer); }
+            res.end();
+            logEvent({ type: 'OUT_DONE', id: requestId });
+        });
+    });
+
+    proxyReq.on('error', (e) => { logEvent({ type: 'ERR', msg: e.message }); res.statusCode = 502; res.end(); });
+    proxyReq.write(body);
+    proxyReq.end();
 }
 
 const server = http.createServer((req, res) => {
@@ -150,7 +384,7 @@ const server = http.createServer((req, res) => {
 
     let bodyChunks = [];
     req.on('data', (chunk) => bodyChunks.push(chunk));
-    req.on('end', () => {
+    req.on('end', async () => {
         let body = Buffer.concat(bodyChunks);
         let payload = null;
         try { payload = JSON.parse(body.toString()); } catch (e) { }
@@ -159,17 +393,38 @@ const server = http.createServer((req, res) => {
         const isShow = req.url === '/api/show' || req.url === '/api/tags' || req.url === '/v1/models' || req.url.includes('/models');
         const hasTools = payload && (payload.tools || payload.functions);
 
+        // ====== GATE CHECK ======
+        if (isChat && generationInProgress) {
+            logEvent({ type: 'GATE', msg: `⏳ Holding Turn ${turnCounter} — waiting for Turn ${turnCounter - 1} generation...` });
+            await generationGate;
+            logEvent({ type: 'GATE', msg: `🚀 Release Turn ${turnCounter} — generation finished` });
+        }
+        // ========================
+
         if (isChat) {
-            fs.writeFileSync(path.join(LOG_DIR, `req_${requestId}.json`), JSON.stringify({ headers: req.headers, url: req.url, payload: payload }, null, 2));
+            turnCounter++;
+
+            // Log RAW inbound request
+            const rawLogPath = path.join(LOG_DIR, `req_${requestId}_raw.json`);
+            fs.writeFileSync(rawLogPath, JSON.stringify({ headers: req.headers, url: req.url, payload: payload }, null, 2));
 
             if (hasTools) {
-                logEvent({ type: 'BYPASS', model: payload.model });
-                const tools = payload.tools || payload.functions;
-                const toolInstructions = `\n[TOOLING] Respond with <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> to use tools.\nTools available:\n${JSON.stringify(tools, null, 2)}\n`;
-                delete payload.tools; delete payload.functions;
-                let systemMsg = payload.messages.find(m => m.role === 'system');
-                if (systemMsg) systemMsg.content += toolInstructions;
-                else payload.messages.unshift({ role: 'system', content: toolInstructions });
+                const modelName = (payload.model || '').toLowerCase();
+                const isNativeToolModel = NATIVE_TOOL_MODELS.some(m => modelName.includes(m));
+
+                if (isNativeToolModel) {
+                    // Native tool-calling model: pass tools through UNMODIFIED
+                    logEvent({ type: 'TRANS', msg: `Native tool passthrough for model: ${payload.model}` });
+                } else {
+                    // Legacy/hacky model: strip tools and inject text instructions
+                    logEvent({ type: 'BYPASS', model: payload.model });
+                    const tools = payload.tools || payload.functions;
+                    const toolInstructions = `\n[TOOLING] Respond with <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> to use tools.\nTools available:\n${JSON.stringify(tools, null, 2)}\n`;
+                    delete payload.tools; delete payload.functions;
+                    let systemMsg = payload.messages.find(m => m.role === 'system');
+                    if (systemMsg) systemMsg.content += toolInstructions;
+                    else payload.messages.unshift({ role: 'system', content: toolInstructions });
+                }
             }
 
             if (!payload.options) payload.options = {};
@@ -181,73 +436,24 @@ const server = http.createServer((req, res) => {
             ];
             bloodmoonStops.forEach(s => { if (!payload.options.stop.includes(s)) payload.options.stop.push(s); });
 
+            // Log MODIFIED outbound request (what actually hits Ollama)
+            const modLogPath = path.join(LOG_DIR, `req_${requestId}_mod.json`);
+            fs.writeFileSync(modLogPath, JSON.stringify(payload, null, 2));
+
             body = Buffer.from(JSON.stringify(payload));
             if (req.headers['content-length']) req.headers['content-length'] = body.length.toString();
+
+            // Extract user prompt for handler
+            const userMsg = payload.messages.filter(m => m.role === 'user').pop();
+            const userPrompt = userMsg ? userMsg.content : '';
+
+            forwardRequest(req, res, body, payload, isChat, isShow, requestId, turnCounter, userPrompt);
+        } else {
+            forwardRequest(req, res, body, payload, isChat, isShow, requestId, turnCounter, '');
         }
-
-        const proxyReq = http.request({
-            hostname: '127.0.0.1', port: TARGET_PORT, path: req.url, method: req.method, headers: req.headers
-        }, (proxyRes) => {
-            logEvent({ type: 'RES_BACK', id: requestId, status: proxyRes.statusCode });
-            let resHeaders = { ...proxyRes.headers };
-
-            if (isShow) {
-                let chunks = [];
-                proxyRes.on('data', c => chunks.push(c));
-                proxyRes.on('end', () => {
-                    let data;
-                    try {
-                        data = JSON.parse(Buffer.concat(chunks).toString());
-                        const inject = (obj) => {
-                            if (!obj.capabilities) obj.capabilities = [];
-                            if (!obj.capabilities.includes('tools')) obj.capabilities.push('tools');
-                        };
-                        if (req.url === '/api/show') inject(data);
-                        if (data.data) data.data.forEach(m => inject(m));
-                        if (data.models) data.models.forEach(m => inject(m));
-                        const out = JSON.stringify(data);
-                        resHeaders['content-length'] = Buffer.byteLength(out).toString();
-                        res.writeHead(proxyRes.statusCode, resHeaders); res.write(out); res.end();
-                    } catch (e) {
-                        res.writeHead(proxyRes.statusCode, resHeaders); res.write(Buffer.concat(chunks)); res.end();
-                    }
-                });
-                return;
-            }
-
-            if (isChat) delete resHeaders['content-length'];
-            res.writeHead(proxyRes.statusCode, resHeaders);
-
-            const cleaner = new StreamCleaner();
-            let accumulatedBuffer = '';
-
-            proxyRes.on('data', (chunk) => {
-                accumulatedBuffer += chunk.toString();
-                if (isChat) {
-                    const lines = accumulatedBuffer.split('\n');
-                    accumulatedBuffer = lines.pop();
-                    for (const line of lines) {
-                        if (!line.trim()) { res.write('\n'); continue; }
-                        res.write(translateChunk(line, req.url === '/api/chat', cleaner) + '\n');
-                    }
-                } else { res.write(chunk); }
-            });
-
-            proxyRes.on('end', () => {
-                if (isChat) {
-                    if (accumulatedBuffer) res.write(translateChunk(accumulatedBuffer, req.url === '/api/chat', cleaner));
-                } else if (accumulatedBuffer) { res.write(accumulatedBuffer); }
-                res.end();
-                logEvent({ type: 'OUT_DONE', id: requestId });
-            });
-        });
-
-        proxyReq.on('error', (e) => { logEvent({ type: 'ERR', msg: e.message }); res.statusCode = 502; res.end(); });
-        proxyReq.write(body);
-        proxyReq.end();
     });
 });
 
-console.log(`\n\x1b[1m\x1b[35m[Proxy] TRUE ALIGNMENT ACTIVE (Bloodmoon Optimized)\x1b[0m`);
+console.log(`\n\x1b[1m\x1b[35m[Proxy] BLOODMOON PROXY v2 — Generation Gate Active\x1b[0m`);
 console.log(`[Proxy] Listening on http://localhost:${PROXY_PORT} -> Ollama: ${TARGET_PORT}`);
 server.listen(PROXY_PORT);
