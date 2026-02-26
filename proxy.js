@@ -190,27 +190,46 @@ function translateChunk(rawChunk, isNative, cleaner) {
             content = cleaner.clean(content);
             // Robust regex for catching JSON blocks that look like tool calls
             // Catches: <tool_call>...</tool_call>, ```json blocks with tool/name/function keys
-            const toolCallRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```json\s*\n\s*(\{\s*"(?:tool|name|function)"[\s\S]*?\})\n\s*```/g;
+            // Also catches raw arrays [ { "name": ... } ] if they appear in a block
+            const toolCallRegex = /<tool_call>([\s\S]*?)<\/tool_call>|```json\s*\n\s*(\[[\s\S]*?\]|\{[\s\S]*?\})\n\s*```/g;
             let match;
             const tool_calls = [];
             while ((match = toolCallRegex.exec(content)) !== null) {
                 try {
                     let rawJson = match[1] || match[2];
-                    const call = JSON.parse(rawJson);
-                    const name = call.name || call.tool;
-                    const args = call.arguments || call.args || call.parameters || {};
+                    let parsed = JSON.parse(rawJson);
 
-                    // OpenAI Standard: arguments MUST be a string
-                    const stringifiedArgs = typeof args === 'object' ? JSON.stringify(args) : args;
+                    // Handle both single object and array of objects
+                    const calls = Array.isArray(parsed) ? parsed : [parsed];
 
-                    if (isNative) {
-                        tool_calls.push({ function: { name: name, arguments: stringifiedArgs } });
-                    } else {
-                        tool_calls.push({
-                            id: "call_" + Math.random().toString(36).substr(2, 9),
-                            type: "function",
-                            function: { name: name, arguments: stringifiedArgs }
-                        });
+                    for (const call of calls) {
+                        const name = call.name || call.tool || (call.function && typeof call.function === 'string' ? call.function : (call.function && call.function.name ? call.function.name : null));
+                        if (!name) continue;
+
+                        let args = call.arguments || call.args || call.parameters || (call.function && call.function.arguments ? call.function.arguments : {});
+
+                        // Sanitize arguments: If the query is something like "\"my journal\"", unwrap it
+                        if (args && typeof args === 'object') {
+                            for (let key in args) {
+                                if (typeof args[key] === 'string') {
+                                    // Remove leading/trailing literal quotes if they are double-wrapped
+                                    args[key] = args[key].replace(/^"|"$/g, '');
+                                }
+                            }
+                        }
+
+                        // OpenAI Standard: arguments MUST be a string
+                        const stringifiedArgs = typeof args === 'object' ? JSON.stringify(args) : args;
+
+                        if (isNative) {
+                            tool_calls.push({ function: { name: name, arguments: stringifiedArgs } });
+                        } else {
+                            tool_calls.push({
+                                id: "call_" + Math.random().toString(36).substr(2, 9),
+                                type: "function",
+                                function: { name: name, arguments: stringifiedArgs }
+                            });
+                        }
                     }
                 } catch (e) { }
             }
